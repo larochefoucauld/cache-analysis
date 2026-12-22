@@ -45,6 +45,14 @@ constexpr size_t kLineProbeRefBegin = 1;
 constexpr size_t kLineProbeRefPoints = 4;
 // The step must hold for this many consecutive probe offsets
 constexpr size_t kLineProbeSustainedPoints = 4;
+// Typical cache line sizes
+constexpr size_t kLineSizeGrid[] = {16, 32, 64, 128, 256};
+// We time `associativity` loads from the same cache set and
+// `probe_count = associativity / kLineProbeDivisor` probe loads that
+// go to another set as soon as the offset crosses the line size.
+// It means that `1/(kLineProbeDivisor + 1)` of all loads speed up at the
+// boundary which makes the average latency drop proportionally.
+constexpr size_t kLineProbeDivisor = 2;
 
 }  // namespace config
 

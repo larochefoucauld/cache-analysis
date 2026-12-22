@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <cstring>
 #include <new>
 #include <vector>
@@ -79,6 +80,24 @@ size_t get_regular_associativity(size_t raw) {
     return candidates == 1 ? result : raw;
 }
 
+// Select the closest grid value
+size_t get_regular_line_size(size_t raw) {
+    size_t result = raw;
+    size_t best_diff = SIZE_MAX;
+    int candidates = 0;
+    for (size_t g : kLineSizeGrid) {
+        size_t diff = g > raw ? g - raw : raw - g;
+        if (diff < best_diff) {
+            best_diff = diff;
+            result = g;
+            candidates = 1;
+        } else if (diff == best_diff) {
+            ++candidates;
+        }
+    }
+    return candidates == 1 ? result : raw;
+}
+
 class CacheAnalyzer {
 public:
     explicit CacheAnalyzer(bool verbose) : verbose_(verbose) {
@@ -86,7 +105,7 @@ public:
         if (ptr == nullptr)
             throw std::bad_alloc();
         // Keep consistent TLB behavior across runs
-        madvise(ptr, kBufferSize, MADV_HUGEPAGE);
+        madvise(ptr, kBufferSize, MADV_NOHUGEPAGE);
         buffer_ = static_cast<char*>(ptr);
         offsets_.reserve(kMaxAccesses + 1);
         latencies_.reserve(kMaxAccesses);
@@ -136,11 +155,15 @@ private:
             offsets_.push_back(i * stride);
     }
 
-    // `associativity` lines of one set (to fill it), plus extra access at `probe_offset`
-    // to a neighbour line
-    void build_line_probe_offsets(size_t stride, size_t associativity, size_t probe_offset) {
-        build_strided_offsets(stride, associativity);
-        offsets_.insert(offsets_.begin(), associativity * stride + probe_offset);
+    // `associativity` lines of one set (to fill it), plus `probe_count` extra accesses
+    // at `probe_offset` to neighbour lines
+    void build_line_probe_offsets(size_t stride, size_t associativity, size_t probe_count,
+                                  size_t probe_offset) {
+        offsets_.clear();
+        for (size_t j = probe_count; j-- > 0;)
+            offsets_.push_back((associativity + j) * stride + probe_offset);
+        for (size_t i = associativity; i-- > 0;)
+            offsets_.push_back(i * stride);
     }
 
     // Make buffer[offsets_[i]] point to buffer[offsets_[i + 1]], cyclically
@@ -269,22 +292,24 @@ private:
 
     // ------------------------------ Cache line analysis ------------------------------
 
-    // If the probe access hits the same cache set as the others - latency is high due to line eviction.
-    // If we land in the next line, latency is low as we hit the fresh cache set. 
-    // We determine the minimal step at which this happens.
+    // If the probe accesses hit the same cache set as the others - latency is high due to
+    // line eviction. If they land in the next line, latency is low as they hit a fresh cache set.
+    // We determine the minimal step at which this happens, then use it for grid lookup.
     size_t measure_line_size(const SetGeometry& geometry) {
+        size_t probe_count = std::max<size_t>(1, geometry.associativity / kLineProbeDivisor);
         std::vector<size_t> probe_offsets;
-        probe_offsets.reserve(kMaxLineProbeOffset);
+        probe_offsets.reserve(kMaxLineProbeOffset / kLineProbeStep + 1);
         latencies_.clear();
         for (size_t d = 0; d <= kMaxLineProbeOffset && d < geometry.set_stride; d += kLineProbeStep) {
-            build_line_probe_offsets(geometry.set_stride, geometry.associativity, d);
+            build_line_probe_offsets(geometry.set_stride, geometry.associativity, probe_count, d);
             probe_offsets.push_back(d);
             latencies_.push_back(measure_latency(kIterations, kLineProbeRepeats));
         }
         if (verbose_) {
             std::printf("line size probe (stride ");
             print_size(geometry.set_stride);
-            std::printf(", %zu accesses): probe offset -> ns/load\n", geometry.associativity);
+            std::printf(", %zu accesses + %zu probes): probe offset -> ns/load\n",
+                        geometry.associativity, probe_count);
             for (size_t i = 0; i < latencies_.size(); ++i)
                 std::printf("%zu:%.2f ", probe_offsets[i], latencies_[i]);
             std::printf("\n\n");
@@ -298,12 +323,12 @@ private:
         // Detect the "jump" point: the first offset from which the latency stays low
         // for several accesses
         double middle = (slow + fast) / 2;
-        for (size_t i = kLineProbeRefBegin + kLineProbeRefPoints; i + kLineProbeSustainedPoints <= latencies_.size(); ++i) {
+        for (size_t i = kLineProbeRefBegin; i + kLineProbeSustainedPoints <= latencies_.size(); ++i) {
             bool sustained = true;
             for (size_t j = i; j < i + kLineProbeSustainedPoints && sustained; ++j)
                 sustained = latencies_[j] < middle;
             if (sustained)
-                return probe_offsets[i];
+                return get_regular_line_size(probe_offsets[i]);
         }
         return 0;
     }
